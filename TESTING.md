@@ -52,7 +52,9 @@ Sunday Dec 27, 2026, America/New_York. Local self-hosted n8n 2.48.6 on Linux wit
 - Live-mode test copy: 33 passed, 0 failed.
 - Restart: 2 passed, 0 failed.
 - Untouched `workflow.json` in demo mode: 8 passed, 0 failed.
-- Demo page, local copy: 21 passed, 0 failed.
+- Demo page: 21 passed, 0 failed on the local copy and on both live URLs.
+
+Cloudflare injects its analytics script into the nobsai.com page. The page's Content Security Policy blocks that script, and the test reports the blocked attempt as a note.
 
 ## Not tested
 

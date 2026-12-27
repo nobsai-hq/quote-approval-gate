@@ -14,7 +14,16 @@ if (!url) {
   await page.setViewport({ width: 1280, height: 900 });
   const errors = [], requests = [];
   page.on('pageerror', e => errors.push(e.message));
-  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('console', m => {
+    if (m.type() !== 'error') return;
+    const text = m.text();
+    // Cloudflare adds an analytics script on the custom domain. The page's CSP blocks it.
+    if (text.includes('static.cloudflareinsights.com') && text.includes('Content Security Policy')) {
+      console.log('note blocked Cloudflare analytics script');
+      return;
+    }
+    errors.push(text);
+  });
   page.on('request', r => requests.push(r.url()));
   const resp = await page.goto(url, { waitUntil: 'networkidle0' });
   const start = requests.length;
