@@ -1,0 +1,10 @@
+{
+  "name": "quote-approval-gate",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-06",
+  "account_id": "ce24ade1292a201e1e0bf396b384eaaf",
+  "workers_dev": true,
+  "routes": [
+    { "pattern": "quote-approval-gate.nobsai.com", "custom_domain": true }
+  ]
+}

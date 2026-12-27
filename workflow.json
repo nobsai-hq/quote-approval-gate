@@ -1,0 +1,538 @@
+{
+  "name": "Quote Approval Gate: no quote goes out without approval (No BS AI template)",
+  "nodes": [
+    {
+      "id": "8a7bb9ad-4e80-4a78-a99a-a655c8884333",
+      "name": "Quote Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "quote-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "9695a861-2009-485a-9fe1-7080bb244d10"
+    },
+    {
+      "id": "f352dfb8-b224-4f70-b61e-77ded0db3dea",
+      "name": "Owner Actions",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "quote-owner",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "d6f2253f-c3d5-48b6-ad80-9909d84ca0e6"
+    },
+    {
+      "id": "4fdd914b-65ce-4215-81a0-84e502d399c6",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "11b85870-2539-4395-8273-1e306c604a2d",
+      "name": "Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// EDIT THESE. Demo mode uses fake sends and needs no accounts.\nconst settings = {\n  business_name: 'Demo Plumbing',\n  timezone: 'America/New_York',\n  demo_mode: true,                 // set false for real Twilio texts and owner notifications\n\n  // Live mode refuses to run until this is true.\n  // First turn on Header Auth for BOTH webhooks, using two different credentials.\n  webhooks_protected: false,\n\n  // Prices are in cents. Incoming requests cannot set their own prices.\n  price_book: {\n    drain_cleaning: { label: 'Drain cleaning', cents: 14900 },\n    faucet_repair: { label: 'Faucet repair', cents: 18000 },\n    water_heater_inspection: { label: 'Water heater inspection', cents: 9900 }\n  },\n  tax_basis_points: 0,             // 700 = 7%. A custom total set by the owner is the final price.\n  approval_hours: 48,\n  reminder_hours: 12,              // one reminder to the owner\n  approvers: ['owner'],\n  opted_out: [],                   // numbers that replied STOP, like '+15550100101'\n  send_start_hour: 8,              // customer texts only from 8 AM to 9 PM business time\n  send_end_hour: 21,\n  max_quotes: 500,\n  retention_days: 30,\n\n  twilio_account_sid: 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',\n  from_number: '',                 // your Twilio number, like +15550100100\n  owner_webhook_url: '',           // Slack, Discord, or another URL that accepts a JSON POST\n  owner_headers: {},               // optional headers for the owner webhook\n  allow_test_clock: false          // leave false in production\n};\nfunction ran(name) { try { return $(name).isExecuted; } catch (e) { return false; } }\nlet source = 'sweep', req = {};\nif (ran('Quote Intake')) { source = 'intake'; req = $('Quote Intake').first().json; }\nelse if (ran('Owner Actions')) { source = 'owner'; req = $('Owner Actions').first().json; }\nlet now = Date.now();\nconst q = req.query || {};\nif ((settings.demo_mode || settings.allow_test_clock) && q.now && !isNaN(Date.parse(q.now))) now = Date.parse(q.now);\nreturn [{ json: { settings, source, body: req.body === undefined ? null : req.body, now } }];\n"
+      }
+    },
+    {
+      "id": "db1d462e-8847-4fb6-a3ae-1764785011d1",
+      "name": "Plan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Quote approval gate rules (No BS AI). MIT license.\n// Shared by the n8n Code nodes, the tests, and the browser demo.\n// Nothing goes to a customer unless an allowed person approves the exact current revision.\nconst QA = (() => {\n  const MIN = 60000, HOUR = 3600000;\n  const DEFAULTS = {\n    business_name: 'Demo Plumbing',\n    timezone: 'America/New_York',\n    demo_mode: true,\n    price_book: {\n      drain_cleaning: { label: 'Drain cleaning', cents: 14900 },\n      faucet_repair: { label: 'Faucet repair', cents: 18000 },\n      water_heater_inspection: { label: 'Water heater inspection', cents: 9900 }\n    },\n    tax_basis_points: 0,\n    approval_hours: 48,\n    reminder_hours: 12,\n    approvers: ['owner'],\n    opted_out: [],\n    send_start_hour: 8,\n    send_end_hour: 21,\n    max_quotes: 500,\n    retention_days: 30\n  };\n  const clone = x => JSON.parse(JSON.stringify(x));\n  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);\n  const isObj = x => x !== null && typeof x === 'object' && !Array.isArray(x);\n  const iso = ms => new Date(ms).toISOString();\n  const money = c => '$' + (c / 100).toFixed(2);\n\n  function cfg(s) { return Object.assign({}, DEFAULTS, s || {}); }\n  function empty() { return { quotes: {}, notices: [] }; }\n\n  function phone(v) {\n    if (typeof v !== 'string') return null;\n    const t = v.trim();\n    if (!/^[+()0-9 .-]+$/.test(t)) return null;\n    const d = t.replace(/\\D/g, '');\n    if (t.startsWith('+')) return /^[1-9][0-9]{7,14}$/.test(d) ? '+' + d : null;\n    if (d.length === 10) return '+1' + d;\n    if (d.length === 11 && d[0] === '1') return '+' + d;\n    return null;\n  }\n  function clean(v, max, required) {\n    if (v === undefined || v === null) v = '';\n    if (typeof v !== 'string') throw new Err(400, 'Text fields must be strings.');\n    const t = v.replace(/[\\u0000-\\u001f\\u007f]/g, ' ').trim();\n    if ((required && !t) || t.length > max) throw new Err(400, 'Missing or too long text field (max ' + max + ' characters).');\n    return t;\n  }\n  class Err extends Error {\n    constructor(status, message, code) { super(message); this.status = status; this.code = code || 'invalid'; }\n  }\n  function fail(status, message, code) { throw new Err(status, message, code); }\n  function validId(v) {\n    return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) && !['__proto__', 'constructor', 'prototype'].includes(v);\n  }\n  function items(v) {\n    if (!Array.isArray(v) || v.length < 1 || v.length > 20) fail(400, 'items must contain 1 to 20 services.');\n    return v.map(i => {\n      if (!isObj(i) || !validId(i.service)) fail(400, 'Each item needs a service key.');\n      const quantity = i.quantity === undefined ? 1 : i.quantity;\n      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) fail(400, 'quantity must be a whole number from 1 to 100.');\n      return { service: i.service, quantity };\n    });\n  }\n  function price(list, custom, c) {\n    if (!Number.isInteger(c.tax_basis_points) || c.tax_basis_points < 0 || c.tax_basis_points > 10000)\n      fail(500, 'tax_basis_points setting is invalid.', 'bad_settings');\n    const missing = [];\n    const lines = list.map(i => {\n      const p = own(c.price_book, i.service) ? c.price_book[i.service] : null;\n      if (!p) { missing.push(i.service); return { service: i.service, label: i.service, quantity: i.quantity, unit_cents: null, line_cents: null }; }\n      if (!Number.isInteger(p.cents) || p.cents < 0 || p.cents > 10000000) fail(500, 'Price book has an invalid price for ' + i.service + '.', 'bad_settings');\n      return { service: i.service, label: String(p.label || i.service), quantity: i.quantity, unit_cents: p.cents, line_cents: p.cents * i.quantity };\n    });\n    if (custom !== null && custom !== undefined) {\n      if (!Number.isInteger(custom) || custom < 1 || custom > 100000000) fail(400, 'custom_total_cents must be a positive whole number of cents.');\n      return { lines, missing: [], custom: true, subtotal_cents: custom, tax_cents: 0, total_cents: custom };\n    }\n    if (missing.length) return { lines, missing, custom: false, subtotal_cents: null, tax_cents: null, total_cents: null };\n    const subtotal = lines.reduce((a, l) => a + l.line_cents, 0);\n    const tax = Math.round(subtotal * c.tax_basis_points / 10000);\n    return { lines, missing, custom: false, subtotal_cents: subtotal, tax_cents: tax, total_cents: subtotal + tax };\n  }\n  function message(q, c) {\n    const first = q.customer_name.split(' ')[0];\n    const desc = q.price.lines.map(l => l.label + (l.quantity > 1 ? ' x' + l.quantity : '')).join(', ');\n    let m = 'Hi ' + first + ', this is ' + c.business_name + '. Quote ' + q.id + ' (revision ' + q.revision + '): ' + desc + '. Total ' + money(q.price.total_cents);\n    m += q.price.custom ? ' (final price).' : ', including ' + money(q.price.tax_cents) + ' tax.';\n    if (q.customer_note) m += ' ' + q.customer_note;\n    m += ' Reply to this text if you have questions. Reply STOP to opt out.';\n    return m;\n  }\n  function localTime(ms, c) {\n    return new Intl.DateTimeFormat('en-US', { timeZone: c.timezone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' }).format(new Date(ms));\n  }\n  function canSendNow(now, c) {\n    if (c.demo_mode && !c.demo_quiet_hours) return true;\n    const h = Number(new Intl.DateTimeFormat('en-US', { timeZone: c.timezone, hourCycle: 'h23', hour: '2-digit' }).format(new Date(now))) % 24;\n    return h >= c.send_start_hour && h < c.send_end_hour;\n  }\n  function log(q, now, event, by, detail) {\n    q.updated_at = iso(now);\n    q.history.push({ at: iso(now), event, revision: q.revision, by: by || 'system', detail: detail || '' });\n    if (q.history.length > 50) q.history.splice(0, q.history.length - 50);\n  }\n  function notice(st, q, event, text, now) {\n    st.notices.push({ id: q.id + ':' + q.revision + ':' + event + ':' + now, quote_id: q.id, revision: q.revision, event, text, attempts: 0, created_at: iso(now) });\n  }\n  function reviewText(q, c) {\n    if (q.status === 'needs_price') return 'Quote ' + q.id + ' revision ' + q.revision + ' for ' + q.customer_name + ' needs a price. Not in the price book: ' + q.price.missing.join(', ') + '. Nothing was sent to the customer.';\n    return 'Quote ' + q.id + ' revision ' + q.revision + ' is waiting for approval. To: ' + q.phone + '. Message: ' + q.message + ' Expires ' + localTime(Date.parse(q.expires_at), c) + '.';\n  }\n  function setDraft(q, now, c) {\n    q.price = price(q.items, q.custom_total_cents, c);\n    q.status = q.price.missing.length ? 'needs_price' : 'pending';\n    q.message = q.price.missing.length ? '' : message(q, c);\n    if (q.message.length > 1500) fail(400, 'The customer message is too long. Use fewer items or a shorter note.');\n    q.expires_at = iso(now + c.approval_hours * HOUR);\n    q.reminder_at = iso(now + c.reminder_hours * HOUR);\n    q.reminded = false;\n    q.approved_by = null;\n    q.approved_revision = null;\n  }\n  const OPEN = ['needs_price', 'pending'];\n  const FINAL = ['sent', 'rejected', 'cancelled', 'expired'];\n\n  function sweepState(st, now, c) {\n    for (const q of Object.values(st.quotes)) {\n      if (OPEN.includes(q.status) && now >= Date.parse(q.expires_at)) {\n        q.status = 'expired';\n        log(q, now, 'expired');\n        notice(st, q, 'expired', 'Quote ' + q.id + ' revision ' + q.revision + ' expired. Nothing was sent to the customer. Revise it to start a new approval.', now);\n      } else if (OPEN.includes(q.status) && !q.reminded && now >= Date.parse(q.reminder_at)) {\n        q.reminded = true;\n        log(q, now, 'reminded');\n        notice(st, q, 'reminder', 'Reminder: ' + reviewText(q, c), now);\n      }\n      if (q.status === 'sending' && now - Date.parse(q.sending_at) >= 10 * MIN) {\n        q.status = 'needs_review';\n        log(q, now, 'needs_review', 'system', 'No send result was recorded.');\n        notice(st, q, 'needs_review', 'Quote ' + q.id + ' has no recorded send result. Check Twilio before doing anything else.', now);\n      }\n    }\n  }\n  function prune(st, now, c) {\n    for (const [id, q] of Object.entries(st.quotes)) {\n      if (FINAL.includes(q.status) && now - Date.parse(q.updated_at) > c.retention_days * 24 * HOUR) delete st.quotes[id];\n    }\n  }\n  function ownerOutbound(st) {\n    if (!st.notices.length) return null;\n    const batch = st.notices.slice(0, 20);\n    const text = batch.map(n => n.text).join('\\n\\n');\n    return { kind: 'owner', notice_ids: batch.map(n => n.id), text,\n      payload: { text, content: text.length > 1900 ? text.slice(0, 1890) + '...' : text,\n        notices: batch.map(n => ({ quote_id: n.quote_id, revision: n.revision, event: n.event, text: n.text })) } };\n  }\n\n  function run(state, source, body, settings, now) {\n    const c = cfg(settings);\n    let st = state && isObj(state.quotes) ? clone(state) : empty();\n    if (!Array.isArray(st.notices)) st.notices = [];\n    // Time-based changes persist even when the requested action is refused.\n    sweepState(st, now, c);\n    const before = clone(st);\n    const done = (status, result, outbound) => ({ state: st, http_status: status, result, outbound: outbound || null });\n    try {\n      if (!(c.approval_hours > 0 && c.reminder_hours > 0 && c.reminder_hours < c.approval_hours))\n        fail(500, 'Settings need approval_hours greater than reminder_hours, and both above zero.', 'bad_settings');\n      if (source === 'sweep') {\n        prune(st, now, c);\n        return done(200, { ok: true, action: 'sweep', pending_notices: st.notices.length }, ownerOutbound(st));\n      }\n      if (!isObj(body)) fail(400, 'Send a JSON object.');\n      if (source === 'intake') {\n        if (body.action !== undefined && body.action !== 'submit') fail(403, 'The intake webhook only creates drafts.', 'forbidden_action');\n        if (!validId(body.quote_id)) fail(400, 'quote_id is required: 1 to 64 letters, numbers, _ or -.');\n        const p = phone(body.phone);\n        if (!p) fail(400, 'phone must be a US 10 digit number or an international number starting with +.');\n        if (body.sms_ok !== undefined && typeof body.sms_ok !== 'boolean') fail(400, 'sms_ok must be true or false.');\n        const input = {\n          customer_name: clean(body.customer_name, 80, true),\n          phone: p, sms_ok: body.sms_ok === true,\n          items: items(body.items),\n          customer_note: clean(body.customer_note, 300, false)\n        };\n        const fingerprint = JSON.stringify(input);\n        if (own(st.quotes, body.quote_id)) {\n          const old = st.quotes[body.quote_id];\n          if (old.fingerprint === fingerprint) return done(200, { ok: true, duplicate: true, quote: old });\n          fail(409, 'This quote_id already exists with different details. Use the owner webhook to revise it.', 'conflict');\n        }\n        prune(st, now, c);\n        if (Object.keys(st.quotes).length >= c.max_quotes) fail(507, 'Quote storage is full. Archive old quotes or move to a database.', 'storage_full');\n        const q = Object.assign({ id: body.quote_id, revision: 1, custom_total_cents: null, created_at: iso(now), fingerprint, history: [], provider_id: null }, input);\n        setDraft(q, now, c);\n        log(q, now, 'created', 'intake');\n        st.quotes[q.id] = q;\n        notice(st, q, 'review', reviewText(q, c), now);\n        return done(201, { ok: true, duplicate: false, quote: q }, ownerOutbound(st));\n      }\n      if (source !== 'owner') fail(403, 'Unknown entry point.', 'forbidden_action');\n      const action = body.action;\n      if (action === 'list') {\n        const list = Object.values(st.quotes).filter(q => !body.status || q.status === body.status);\n        return done(200, { ok: true, count: list.length, quotes: list });\n      }\n      if (action === 'reset') {\n        if (!c.demo_mode) fail(403, 'Reset only works in demo mode.', 'forbidden_action');\n        st = empty();\n        return done(200, { ok: true, reset: true });\n      }\n      if (!validId(body.quote_id)) fail(400, 'quote_id is required.');\n      if (!own(st.quotes, body.quote_id)) fail(404, 'Quote not found.', 'not_found');\n      const q = st.quotes[body.quote_id];\n      if (action === 'get') return done(200, { ok: true, quote: q });\n      if (!['approve', 'reject', 'revise', 'cancel', 'resolve'].includes(action)) fail(400, 'Unknown action.');\n      if (typeof body.approver !== 'string' || !c.approvers.includes(body.approver)) fail(403, 'approver is not on the allowed list.', 'forbidden_approver');\n      if (!Number.isInteger(body.revision)) fail(400, 'revision is required as a whole number.');\n      if (body.revision !== q.revision) fail(409, 'This approval or change is for revision ' + body.revision + '. The current revision is ' + q.revision + '. Review the current quote.', 'stale_revision');\n      const by = body.approver;\n\n      if (action === 'approve') {\n        if (q.status !== 'pending') fail(409, 'Quote is ' + q.status + '. Only a pending quote can be approved.', 'wrong_status');\n        if (!q.price.custom) {\n          const current = price(q.items, null, c);\n          if (JSON.stringify(current) !== JSON.stringify(q.price)) fail(409, 'The price book changed after this draft. Revise the quote and review the new price.', 'price_changed');\n        }\n        if (message(q, c) !== q.message) fail(409, 'The message settings changed after this draft. Revise the quote and review it again.', 'message_changed');\n        if (!q.sms_ok) fail(409, 'The customer has not agreed to text messages. Nothing was sent.', 'no_consent');\n        if ((c.opted_out || []).map(phone).includes(q.phone)) fail(409, 'The customer opted out. Nothing was sent.', 'opted_out');\n        if (!canSendNow(now, c)) fail(409, 'It is outside sending hours in ' + c.timezone + '. Approve again during sending hours.', 'quiet_hours');\n        q.status = 'sending';\n        q.sending_at = iso(now);\n        q.approved_by = by;\n        q.approved_revision = q.revision;\n        log(q, now, 'approved', by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q }, {\n          kind: 'customer', quote_id: q.id, revision: q.revision,\n          To: q.phone, From: c.from_number || '', Body: q.message,\n          demo_outcome: c.demo_mode && typeof body.demo_outcome === 'string' ? body.demo_outcome : 'sent'\n        });\n      }\n      if (action === 'revise') {\n        if (!['needs_price', 'pending', 'expired', 'send_failed', 'rejected'].includes(q.status))\n          fail(409, 'Quote is ' + q.status + ' and cannot be revised.', 'wrong_status');\n        if (body.items !== undefined) q.items = items(body.items);\n        if (body.customer_name !== undefined) q.customer_name = clean(body.customer_name, 80, true);\n        if (body.phone !== undefined) {\n          const p = phone(body.phone);\n          if (!p) fail(400, 'phone is invalid.');\n          q.phone = p;\n        }\n        if (body.sms_ok !== undefined) {\n          if (typeof body.sms_ok !== 'boolean') fail(400, 'sms_ok must be true or false.');\n          q.sms_ok = body.sms_ok;\n        }\n        if (body.customer_note !== undefined) q.customer_note = clean(body.customer_note, 300, false);\n        q.custom_total_cents = body.custom_total_cents === undefined ? null : body.custom_total_cents;\n        q.revision += 1;\n        setDraft(q, now, c);\n        log(q, now, 'revised', by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        notice(st, q, 'review', reviewText(q, c), now);\n        return done(200, { ok: true, quote: q }, ownerOutbound(st));\n      }\n      if (action === 'reject' || action === 'cancel') {\n        if (!['needs_price', 'pending', 'expired', 'send_failed'].includes(q.status))\n          fail(409, 'Quote is ' + q.status + ' and cannot be ' + (action === 'reject' ? 'rejected' : 'cancelled') + '.', 'wrong_status');\n        q.status = action === 'reject' ? 'rejected' : 'cancelled';\n        log(q, now, q.status, by, clean(body.reason, 300, false));\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q });\n      }\n      if (action === 'resolve') {\n        if (q.status !== 'needs_review') fail(409, 'Only a quote that needs review can be resolved.', 'wrong_status');\n        if (body.outcome === 'sent') {\n          q.status = 'sent';\n          q.provider_id = clean(body.provider_id, 100, false) || null;\n        } else if (body.outcome === 'not_sent') {\n          q.status = 'send_failed';\n        } else fail(400, 'outcome must be sent or not_sent.');\n        log(q, now, 'resolved_' + body.outcome, by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q });\n      }\n    } catch (e) {\n      if (!(e instanceof Err)) throw e;\n      st = before;\n      return done(e.status, { ok: false, error: e.code, message: e.message });\n    }\n  }\n\n  function statusOf(r) {\n    if (!r) return 0;\n    const n = Number(r.statusCode !== undefined ? r.statusCode : r.status);\n    return Number.isFinite(n) ? n : 0;\n  }\n  function record(state, plan, response, settings, now) {\n    const c = cfg(settings);\n    const st = clone(state);\n    const out = plan.outbound;\n    let result = clone(plan.result);\n    let http_status = plan.http_status;\n    if (!out) return { state: st, http_status, result };\n    const code = statusOf(response);\n    let body = response && response.body !== undefined ? response.body : {};\n    if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\n    if (!isObj(body)) body = {};\n    const ok = code >= 200 && code < 300;\n\n    if (out.kind === 'owner') {\n      if (ok) {\n        st.notices = st.notices.filter(n => !out.notice_ids.includes(n.id));\n      } else {\n        for (const n of st.notices) if (out.notice_ids.includes(n.id)) n.attempts += 1;\n        const dropped = st.notices.filter(n => n.attempts >= 3);\n        for (const n of dropped) {\n          if (own(st.quotes, n.quote_id)) log(st.quotes[n.quote_id], now, 'owner_notice_failed', 'system', n.event);\n        }\n        st.notices = st.notices.filter(n => n.attempts < 3);\n        // Move failed notices behind newer ones so later notices are not blocked.\n        const failed = st.notices.filter(n => out.notice_ids.includes(n.id));\n        st.notices = st.notices.filter(n => !out.notice_ids.includes(n.id)).concat(failed);\n      }\n      result.owner_notified = ok;\n      if (result.quote && own(st.quotes, result.quote.id)) result.quote = st.quotes[result.quote.id];\n      return { state: st, http_status, result };\n    }\n\n    const q = st.quotes[out.quote_id];\n    if (!q || q.status !== 'sending' || q.revision !== out.revision) {\n      return { state: st, http_status: 409, result: { ok: false, error: 'wrong_status', message: 'No matching send was in progress.' } };\n    }\n    if (ok && typeof body.sid === 'string' && body.sid) {\n      q.status = 'sent';\n      q.provider_id = body.sid;\n      q.sent_at = iso(now);\n      log(q, now, 'sent', 'system', body.sid);\n    } else if (code >= 400 && code < 500 && code !== 408) {\n      q.status = 'send_failed';\n      log(q, now, 'send_failed', 'system', 'HTTP ' + code + (body.code ? ', provider code ' + body.code : ''));\n      notice(st, q, 'send_failed', 'Quote ' + q.id + ' was rejected by the text provider (HTTP ' + code + '). Nothing was sent. Fix the problem, revise the quote, and approve it again.', now);\n      http_status = 502;\n    } else {\n      q.status = 'needs_review';\n      log(q, now, 'needs_review', 'system', code ? 'HTTP ' + code : 'No response');\n      notice(st, q, 'needs_review', 'Quote ' + q.id + ': unknown send result. Check Twilio, then resolve it as sent or not_sent. It will not be sent again automatically.', now);\n      http_status = 502;\n    }\n    result = { ok: q.status === 'sent', quote: q };\n    return { state: st, http_status, result };\n  }\n\n  function demoResponse(out) {\n    if (!out) return {};\n    if (out.kind === 'owner') return { statusCode: 200, body: { ok: true } };\n    if (out.demo_outcome === 'rejected') return { statusCode: 400, body: { code: 21211, message: 'Demo: invalid number' } };\n    if (out.demo_outcome === 'timeout') return { statusCode: 0, body: {} };\n    return { statusCode: 201, body: { sid: 'SM_demo_' + out.quote_id + '_' + out.revision } };\n  }\n\n  return { DEFAULTS, empty, run, record, demoResponse, phone, price, cfg, MIN, HOUR };\n})();\n\n\nconst s = $('Settings').first().json;\nconst c = s.settings;\nconst root = $getWorkflowStaticData('global');\nconst key = c.demo_mode ? 'quoteApprovalDemo' : 'quoteApprovalLive';\nlet p;\nconst missing = [];\nif (!c.demo_mode) {\n  if (c.webhooks_protected !== true) missing.push('webhooks_protected');\n  if (!/^AC[A-Za-z0-9]+$/.test(c.twilio_account_sid || '') || c.twilio_account_sid === 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx') missing.push('twilio_account_sid');\n  if (!QA.phone(c.from_number)) missing.push('from_number');\n  if (!/^https?:\\/\\//.test(c.owner_webhook_url || '')) missing.push('owner_webhook_url');\n}\nif (missing.length) {\n  p = { http_status: 503, result: { ok: false, error: 'not_configured', message: 'Live mode is not ready: ' + missing.join(', ') }, outbound: null };\n} else {\n  p = QA.run(root[key], s.source, s.body, c, s.now);\n  root[key] = p.state;\n}\nreturn [{ json: { http_status: p.http_status, result: p.result, outbound: p.outbound, has_outbound: !!p.outbound,\n  kind: p.outbound ? p.outbound.kind : 'none', demo_mode: c.demo_mode === true } }];\n"
+      }
+    },
+    {
+      "id": "2821301e-c44d-4df8-8e1c-fcb90adcd3d6",
+      "name": "Needs a Message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "bb3a2518-47a5-499e-aa41-a88c3808ab4e",
+              "leftValue": "={{ $json.has_outbound === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "28c3b9cd-eeee-4a26-8078-f7338be83e10",
+      "name": "Demo Mode?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "a836a212-1524-4152-91d6-7b22e8d8681d",
+              "leftValue": "={{ $json.demo_mode === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "2c581cba-e0c6-4ddf-9536-f43396a3bcf2",
+      "name": "Demo Delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// Quote approval gate rules (No BS AI). MIT license.\n// Shared by the n8n Code nodes, the tests, and the browser demo.\n// Nothing goes to a customer unless an allowed person approves the exact current revision.\nconst QA = (() => {\n  const MIN = 60000, HOUR = 3600000;\n  const DEFAULTS = {\n    business_name: 'Demo Plumbing',\n    timezone: 'America/New_York',\n    demo_mode: true,\n    price_book: {\n      drain_cleaning: { label: 'Drain cleaning', cents: 14900 },\n      faucet_repair: { label: 'Faucet repair', cents: 18000 },\n      water_heater_inspection: { label: 'Water heater inspection', cents: 9900 }\n    },\n    tax_basis_points: 0,\n    approval_hours: 48,\n    reminder_hours: 12,\n    approvers: ['owner'],\n    opted_out: [],\n    send_start_hour: 8,\n    send_end_hour: 21,\n    max_quotes: 500,\n    retention_days: 30\n  };\n  const clone = x => JSON.parse(JSON.stringify(x));\n  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);\n  const isObj = x => x !== null && typeof x === 'object' && !Array.isArray(x);\n  const iso = ms => new Date(ms).toISOString();\n  const money = c => '$' + (c / 100).toFixed(2);\n\n  function cfg(s) { return Object.assign({}, DEFAULTS, s || {}); }\n  function empty() { return { quotes: {}, notices: [] }; }\n\n  function phone(v) {\n    if (typeof v !== 'string') return null;\n    const t = v.trim();\n    if (!/^[+()0-9 .-]+$/.test(t)) return null;\n    const d = t.replace(/\\D/g, '');\n    if (t.startsWith('+')) return /^[1-9][0-9]{7,14}$/.test(d) ? '+' + d : null;\n    if (d.length === 10) return '+1' + d;\n    if (d.length === 11 && d[0] === '1') return '+' + d;\n    return null;\n  }\n  function clean(v, max, required) {\n    if (v === undefined || v === null) v = '';\n    if (typeof v !== 'string') throw new Err(400, 'Text fields must be strings.');\n    const t = v.replace(/[\\u0000-\\u001f\\u007f]/g, ' ').trim();\n    if ((required && !t) || t.length > max) throw new Err(400, 'Missing or too long text field (max ' + max + ' characters).');\n    return t;\n  }\n  class Err extends Error {\n    constructor(status, message, code) { super(message); this.status = status; this.code = code || 'invalid'; }\n  }\n  function fail(status, message, code) { throw new Err(status, message, code); }\n  function validId(v) {\n    return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) && !['__proto__', 'constructor', 'prototype'].includes(v);\n  }\n  function items(v) {\n    if (!Array.isArray(v) || v.length < 1 || v.length > 20) fail(400, 'items must contain 1 to 20 services.');\n    return v.map(i => {\n      if (!isObj(i) || !validId(i.service)) fail(400, 'Each item needs a service key.');\n      const quantity = i.quantity === undefined ? 1 : i.quantity;\n      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) fail(400, 'quantity must be a whole number from 1 to 100.');\n      return { service: i.service, quantity };\n    });\n  }\n  function price(list, custom, c) {\n    if (!Number.isInteger(c.tax_basis_points) || c.tax_basis_points < 0 || c.tax_basis_points > 10000)\n      fail(500, 'tax_basis_points setting is invalid.', 'bad_settings');\n    const missing = [];\n    const lines = list.map(i => {\n      const p = own(c.price_book, i.service) ? c.price_book[i.service] : null;\n      if (!p) { missing.push(i.service); return { service: i.service, label: i.service, quantity: i.quantity, unit_cents: null, line_cents: null }; }\n      if (!Number.isInteger(p.cents) || p.cents < 0 || p.cents > 10000000) fail(500, 'Price book has an invalid price for ' + i.service + '.', 'bad_settings');\n      return { service: i.service, label: String(p.label || i.service), quantity: i.quantity, unit_cents: p.cents, line_cents: p.cents * i.quantity };\n    });\n    if (custom !== null && custom !== undefined) {\n      if (!Number.isInteger(custom) || custom < 1 || custom > 100000000) fail(400, 'custom_total_cents must be a positive whole number of cents.');\n      return { lines, missing: [], custom: true, subtotal_cents: custom, tax_cents: 0, total_cents: custom };\n    }\n    if (missing.length) return { lines, missing, custom: false, subtotal_cents: null, tax_cents: null, total_cents: null };\n    const subtotal = lines.reduce((a, l) => a + l.line_cents, 0);\n    const tax = Math.round(subtotal * c.tax_basis_points / 10000);\n    return { lines, missing, custom: false, subtotal_cents: subtotal, tax_cents: tax, total_cents: subtotal + tax };\n  }\n  function message(q, c) {\n    const first = q.customer_name.split(' ')[0];\n    const desc = q.price.lines.map(l => l.label + (l.quantity > 1 ? ' x' + l.quantity : '')).join(', ');\n    let m = 'Hi ' + first + ', this is ' + c.business_name + '. Quote ' + q.id + ' (revision ' + q.revision + '): ' + desc + '. Total ' + money(q.price.total_cents);\n    m += q.price.custom ? ' (final price).' : ', including ' + money(q.price.tax_cents) + ' tax.';\n    if (q.customer_note) m += ' ' + q.customer_note;\n    m += ' Reply to this text if you have questions. Reply STOP to opt out.';\n    return m;\n  }\n  function localTime(ms, c) {\n    return new Intl.DateTimeFormat('en-US', { timeZone: c.timezone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' }).format(new Date(ms));\n  }\n  function canSendNow(now, c) {\n    if (c.demo_mode && !c.demo_quiet_hours) return true;\n    const h = Number(new Intl.DateTimeFormat('en-US', { timeZone: c.timezone, hourCycle: 'h23', hour: '2-digit' }).format(new Date(now))) % 24;\n    return h >= c.send_start_hour && h < c.send_end_hour;\n  }\n  function log(q, now, event, by, detail) {\n    q.updated_at = iso(now);\n    q.history.push({ at: iso(now), event, revision: q.revision, by: by || 'system', detail: detail || '' });\n    if (q.history.length > 50) q.history.splice(0, q.history.length - 50);\n  }\n  function notice(st, q, event, text, now) {\n    st.notices.push({ id: q.id + ':' + q.revision + ':' + event + ':' + now, quote_id: q.id, revision: q.revision, event, text, attempts: 0, created_at: iso(now) });\n  }\n  function reviewText(q, c) {\n    if (q.status === 'needs_price') return 'Quote ' + q.id + ' revision ' + q.revision + ' for ' + q.customer_name + ' needs a price. Not in the price book: ' + q.price.missing.join(', ') + '. Nothing was sent to the customer.';\n    return 'Quote ' + q.id + ' revision ' + q.revision + ' is waiting for approval. To: ' + q.phone + '. Message: ' + q.message + ' Expires ' + localTime(Date.parse(q.expires_at), c) + '.';\n  }\n  function setDraft(q, now, c) {\n    q.price = price(q.items, q.custom_total_cents, c);\n    q.status = q.price.missing.length ? 'needs_price' : 'pending';\n    q.message = q.price.missing.length ? '' : message(q, c);\n    if (q.message.length > 1500) fail(400, 'The customer message is too long. Use fewer items or a shorter note.');\n    q.expires_at = iso(now + c.approval_hours * HOUR);\n    q.reminder_at = iso(now + c.reminder_hours * HOUR);\n    q.reminded = false;\n    q.approved_by = null;\n    q.approved_revision = null;\n  }\n  const OPEN = ['needs_price', 'pending'];\n  const FINAL = ['sent', 'rejected', 'cancelled', 'expired'];\n\n  function sweepState(st, now, c) {\n    for (const q of Object.values(st.quotes)) {\n      if (OPEN.includes(q.status) && now >= Date.parse(q.expires_at)) {\n        q.status = 'expired';\n        log(q, now, 'expired');\n        notice(st, q, 'expired', 'Quote ' + q.id + ' revision ' + q.revision + ' expired. Nothing was sent to the customer. Revise it to start a new approval.', now);\n      } else if (OPEN.includes(q.status) && !q.reminded && now >= Date.parse(q.reminder_at)) {\n        q.reminded = true;\n        log(q, now, 'reminded');\n        notice(st, q, 'reminder', 'Reminder: ' + reviewText(q, c), now);\n      }\n      if (q.status === 'sending' && now - Date.parse(q.sending_at) >= 10 * MIN) {\n        q.status = 'needs_review';\n        log(q, now, 'needs_review', 'system', 'No send result was recorded.');\n        notice(st, q, 'needs_review', 'Quote ' + q.id + ' has no recorded send result. Check Twilio before doing anything else.', now);\n      }\n    }\n  }\n  function prune(st, now, c) {\n    for (const [id, q] of Object.entries(st.quotes)) {\n      if (FINAL.includes(q.status) && now - Date.parse(q.updated_at) > c.retention_days * 24 * HOUR) delete st.quotes[id];\n    }\n  }\n  function ownerOutbound(st) {\n    if (!st.notices.length) return null;\n    const batch = st.notices.slice(0, 20);\n    const text = batch.map(n => n.text).join('\\n\\n');\n    return { kind: 'owner', notice_ids: batch.map(n => n.id), text,\n      payload: { text, content: text.length > 1900 ? text.slice(0, 1890) + '...' : text,\n        notices: batch.map(n => ({ quote_id: n.quote_id, revision: n.revision, event: n.event, text: n.text })) } };\n  }\n\n  function run(state, source, body, settings, now) {\n    const c = cfg(settings);\n    let st = state && isObj(state.quotes) ? clone(state) : empty();\n    if (!Array.isArray(st.notices)) st.notices = [];\n    // Time-based changes persist even when the requested action is refused.\n    sweepState(st, now, c);\n    const before = clone(st);\n    const done = (status, result, outbound) => ({ state: st, http_status: status, result, outbound: outbound || null });\n    try {\n      if (!(c.approval_hours > 0 && c.reminder_hours > 0 && c.reminder_hours < c.approval_hours))\n        fail(500, 'Settings need approval_hours greater than reminder_hours, and both above zero.', 'bad_settings');\n      if (source === 'sweep') {\n        prune(st, now, c);\n        return done(200, { ok: true, action: 'sweep', pending_notices: st.notices.length }, ownerOutbound(st));\n      }\n      if (!isObj(body)) fail(400, 'Send a JSON object.');\n      if (source === 'intake') {\n        if (body.action !== undefined && body.action !== 'submit') fail(403, 'The intake webhook only creates drafts.', 'forbidden_action');\n        if (!validId(body.quote_id)) fail(400, 'quote_id is required: 1 to 64 letters, numbers, _ or -.');\n        const p = phone(body.phone);\n        if (!p) fail(400, 'phone must be a US 10 digit number or an international number starting with +.');\n        if (body.sms_ok !== undefined && typeof body.sms_ok !== 'boolean') fail(400, 'sms_ok must be true or false.');\n        const input = {\n          customer_name: clean(body.customer_name, 80, true),\n          phone: p, sms_ok: body.sms_ok === true,\n          items: items(body.items),\n          customer_note: clean(body.customer_note, 300, false)\n        };\n        const fingerprint = JSON.stringify(input);\n        if (own(st.quotes, body.quote_id)) {\n          const old = st.quotes[body.quote_id];\n          if (old.fingerprint === fingerprint) return done(200, { ok: true, duplicate: true, quote: old });\n          fail(409, 'This quote_id already exists with different details. Use the owner webhook to revise it.', 'conflict');\n        }\n        prune(st, now, c);\n        if (Object.keys(st.quotes).length >= c.max_quotes) fail(507, 'Quote storage is full. Archive old quotes or move to a database.', 'storage_full');\n        const q = Object.assign({ id: body.quote_id, revision: 1, custom_total_cents: null, created_at: iso(now), fingerprint, history: [], provider_id: null }, input);\n        setDraft(q, now, c);\n        log(q, now, 'created', 'intake');\n        st.quotes[q.id] = q;\n        notice(st, q, 'review', reviewText(q, c), now);\n        return done(201, { ok: true, duplicate: false, quote: q }, ownerOutbound(st));\n      }\n      if (source !== 'owner') fail(403, 'Unknown entry point.', 'forbidden_action');\n      const action = body.action;\n      if (action === 'list') {\n        const list = Object.values(st.quotes).filter(q => !body.status || q.status === body.status);\n        return done(200, { ok: true, count: list.length, quotes: list });\n      }\n      if (action === 'reset') {\n        if (!c.demo_mode) fail(403, 'Reset only works in demo mode.', 'forbidden_action');\n        st = empty();\n        return done(200, { ok: true, reset: true });\n      }\n      if (!validId(body.quote_id)) fail(400, 'quote_id is required.');\n      if (!own(st.quotes, body.quote_id)) fail(404, 'Quote not found.', 'not_found');\n      const q = st.quotes[body.quote_id];\n      if (action === 'get') return done(200, { ok: true, quote: q });\n      if (!['approve', 'reject', 'revise', 'cancel', 'resolve'].includes(action)) fail(400, 'Unknown action.');\n      if (typeof body.approver !== 'string' || !c.approvers.includes(body.approver)) fail(403, 'approver is not on the allowed list.', 'forbidden_approver');\n      if (!Number.isInteger(body.revision)) fail(400, 'revision is required as a whole number.');\n      if (body.revision !== q.revision) fail(409, 'This approval or change is for revision ' + body.revision + '. The current revision is ' + q.revision + '. Review the current quote.', 'stale_revision');\n      const by = body.approver;\n\n      if (action === 'approve') {\n        if (q.status !== 'pending') fail(409, 'Quote is ' + q.status + '. Only a pending quote can be approved.', 'wrong_status');\n        if (!q.price.custom) {\n          const current = price(q.items, null, c);\n          if (JSON.stringify(current) !== JSON.stringify(q.price)) fail(409, 'The price book changed after this draft. Revise the quote and review the new price.', 'price_changed');\n        }\n        if (message(q, c) !== q.message) fail(409, 'The message settings changed after this draft. Revise the quote and review it again.', 'message_changed');\n        if (!q.sms_ok) fail(409, 'The customer has not agreed to text messages. Nothing was sent.', 'no_consent');\n        if ((c.opted_out || []).map(phone).includes(q.phone)) fail(409, 'The customer opted out. Nothing was sent.', 'opted_out');\n        if (!canSendNow(now, c)) fail(409, 'It is outside sending hours in ' + c.timezone + '. Approve again during sending hours.', 'quiet_hours');\n        q.status = 'sending';\n        q.sending_at = iso(now);\n        q.approved_by = by;\n        q.approved_revision = q.revision;\n        log(q, now, 'approved', by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q }, {\n          kind: 'customer', quote_id: q.id, revision: q.revision,\n          To: q.phone, From: c.from_number || '', Body: q.message,\n          demo_outcome: c.demo_mode && typeof body.demo_outcome === 'string' ? body.demo_outcome : 'sent'\n        });\n      }\n      if (action === 'revise') {\n        if (!['needs_price', 'pending', 'expired', 'send_failed', 'rejected'].includes(q.status))\n          fail(409, 'Quote is ' + q.status + ' and cannot be revised.', 'wrong_status');\n        if (body.items !== undefined) q.items = items(body.items);\n        if (body.customer_name !== undefined) q.customer_name = clean(body.customer_name, 80, true);\n        if (body.phone !== undefined) {\n          const p = phone(body.phone);\n          if (!p) fail(400, 'phone is invalid.');\n          q.phone = p;\n        }\n        if (body.sms_ok !== undefined) {\n          if (typeof body.sms_ok !== 'boolean') fail(400, 'sms_ok must be true or false.');\n          q.sms_ok = body.sms_ok;\n        }\n        if (body.customer_note !== undefined) q.customer_note = clean(body.customer_note, 300, false);\n        q.custom_total_cents = body.custom_total_cents === undefined ? null : body.custom_total_cents;\n        q.revision += 1;\n        setDraft(q, now, c);\n        log(q, now, 'revised', by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        notice(st, q, 'review', reviewText(q, c), now);\n        return done(200, { ok: true, quote: q }, ownerOutbound(st));\n      }\n      if (action === 'reject' || action === 'cancel') {\n        if (!['needs_price', 'pending', 'expired', 'send_failed'].includes(q.status))\n          fail(409, 'Quote is ' + q.status + ' and cannot be ' + (action === 'reject' ? 'rejected' : 'cancelled') + '.', 'wrong_status');\n        q.status = action === 'reject' ? 'rejected' : 'cancelled';\n        log(q, now, q.status, by, clean(body.reason, 300, false));\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q });\n      }\n      if (action === 'resolve') {\n        if (q.status !== 'needs_review') fail(409, 'Only a quote that needs review can be resolved.', 'wrong_status');\n        if (body.outcome === 'sent') {\n          q.status = 'sent';\n          q.provider_id = clean(body.provider_id, 100, false) || null;\n        } else if (body.outcome === 'not_sent') {\n          q.status = 'send_failed';\n        } else fail(400, 'outcome must be sent or not_sent.');\n        log(q, now, 'resolved_' + body.outcome, by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q });\n      }\n    } catch (e) {\n      if (!(e instanceof Err)) throw e;\n      st = before;\n      return done(e.status, { ok: false, error: e.code, message: e.message });\n    }\n  }\n\n  function statusOf(r) {\n    if (!r) return 0;\n    const n = Number(r.statusCode !== undefined ? r.statusCode : r.status);\n    return Number.isFinite(n) ? n : 0;\n  }\n  function record(state, plan, response, settings, now) {\n    const c = cfg(settings);\n    const st = clone(state);\n    const out = plan.outbound;\n    let result = clone(plan.result);\n    let http_status = plan.http_status;\n    if (!out) return { state: st, http_status, result };\n    const code = statusOf(response);\n    let body = response && response.body !== undefined ? response.body : {};\n    if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\n    if (!isObj(body)) body = {};\n    const ok = code >= 200 && code < 300;\n\n    if (out.kind === 'owner') {\n      if (ok) {\n        st.notices = st.notices.filter(n => !out.notice_ids.includes(n.id));\n      } else {\n        for (const n of st.notices) if (out.notice_ids.includes(n.id)) n.attempts += 1;\n        const dropped = st.notices.filter(n => n.attempts >= 3);\n        for (const n of dropped) {\n          if (own(st.quotes, n.quote_id)) log(st.quotes[n.quote_id], now, 'owner_notice_failed', 'system', n.event);\n        }\n        st.notices = st.notices.filter(n => n.attempts < 3);\n        // Move failed notices behind newer ones so later notices are not blocked.\n        const failed = st.notices.filter(n => out.notice_ids.includes(n.id));\n        st.notices = st.notices.filter(n => !out.notice_ids.includes(n.id)).concat(failed);\n      }\n      result.owner_notified = ok;\n      if (result.quote && own(st.quotes, result.quote.id)) result.quote = st.quotes[result.quote.id];\n      return { state: st, http_status, result };\n    }\n\n    const q = st.quotes[out.quote_id];\n    if (!q || q.status !== 'sending' || q.revision !== out.revision) {\n      return { state: st, http_status: 409, result: { ok: false, error: 'wrong_status', message: 'No matching send was in progress.' } };\n    }\n    if (ok && typeof body.sid === 'string' && body.sid) {\n      q.status = 'sent';\n      q.provider_id = body.sid;\n      q.sent_at = iso(now);\n      log(q, now, 'sent', 'system', body.sid);\n    } else if (code >= 400 && code < 500 && code !== 408) {\n      q.status = 'send_failed';\n      log(q, now, 'send_failed', 'system', 'HTTP ' + code + (body.code ? ', provider code ' + body.code : ''));\n      notice(st, q, 'send_failed', 'Quote ' + q.id + ' was rejected by the text provider (HTTP ' + code + '). Nothing was sent. Fix the problem, revise the quote, and approve it again.', now);\n      http_status = 502;\n    } else {\n      q.status = 'needs_review';\n      log(q, now, 'needs_review', 'system', code ? 'HTTP ' + code : 'No response');\n      notice(st, q, 'needs_review', 'Quote ' + q.id + ': unknown send result. Check Twilio, then resolve it as sent or not_sent. It will not be sent again automatically.', now);\n      http_status = 502;\n    }\n    result = { ok: q.status === 'sent', quote: q };\n    return { state: st, http_status, result };\n  }\n\n  function demoResponse(out) {\n    if (!out) return {};\n    if (out.kind === 'owner') return { statusCode: 200, body: { ok: true } };\n    if (out.demo_outcome === 'rejected') return { statusCode: 400, body: { code: 21211, message: 'Demo: invalid number' } };\n    if (out.demo_outcome === 'timeout') return { statusCode: 0, body: {} };\n    return { statusCode: 201, body: { sid: 'SM_demo_' + out.quote_id + '_' + out.revision } };\n  }\n\n  return { DEFAULTS, empty, run, record, demoResponse, phone, price, cfg, MIN, HOUR };\n})();\n\n\nconst p = $('Plan').first().json;\nreturn [{ json: QA.demoResponse(p.outbound) }];\n"
+      }
+    },
+    {
+      "id": "78bcfd3c-9101-4558-96b3-83cab853f362",
+      "name": "Customer Message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "3a42ae96-d078-461a-899e-4ae8df0475ca",
+              "leftValue": "={{ $json.kind === 'customer' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7c98e97c-0f13-4560-9687-26682909e4d1",
+      "name": "Twilio: Send Approved Quote",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.twilio.com/2010-04-01/Accounts/{{ $('Settings').first().json.settings.twilio_account_sid }}/Messages.json",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "twilioApi",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "specifyBody": "keypair",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "To",
+              "value": "={{ $json.outbound.To }}"
+            },
+            {
+              "name": "From",
+              "value": "={{ $json.outbound.From }}"
+            },
+            {
+              "name": "Body",
+              "value": "={{ $json.outbound.Body }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "00088f57-8f91-4995-95ec-7b83fc54b71d",
+      "name": "Notify Owner",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        320
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Settings').first().json.settings.owner_webhook_url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($('Settings').first().json.settings.owner_headers || {}) }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.outbound.payload) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 15000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "f866cfbb-e8d8-402f-982c-6b58cbc631e9",
+      "name": "Record Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Quote approval gate rules (No BS AI). MIT license.\n// Shared by the n8n Code nodes, the tests, and the browser demo.\n// Nothing goes to a customer unless an allowed person approves the exact current revision.\nconst QA = (() => {\n  const MIN = 60000, HOUR = 3600000;\n  const DEFAULTS = {\n    business_name: 'Demo Plumbing',\n    timezone: 'America/New_York',\n    demo_mode: true,\n    price_book: {\n      drain_cleaning: { label: 'Drain cleaning', cents: 14900 },\n      faucet_repair: { label: 'Faucet repair', cents: 18000 },\n      water_heater_inspection: { label: 'Water heater inspection', cents: 9900 }\n    },\n    tax_basis_points: 0,\n    approval_hours: 48,\n    reminder_hours: 12,\n    approvers: ['owner'],\n    opted_out: [],\n    send_start_hour: 8,\n    send_end_hour: 21,\n    max_quotes: 500,\n    retention_days: 30\n  };\n  const clone = x => JSON.parse(JSON.stringify(x));\n  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);\n  const isObj = x => x !== null && typeof x === 'object' && !Array.isArray(x);\n  const iso = ms => new Date(ms).toISOString();\n  const money = c => '$' + (c / 100).toFixed(2);\n\n  function cfg(s) { return Object.assign({}, DEFAULTS, s || {}); }\n  function empty() { return { quotes: {}, notices: [] }; }\n\n  function phone(v) {\n    if (typeof v !== 'string') return null;\n    const t = v.trim();\n    if (!/^[+()0-9 .-]+$/.test(t)) return null;\n    const d = t.replace(/\\D/g, '');\n    if (t.startsWith('+')) return /^[1-9][0-9]{7,14}$/.test(d) ? '+' + d : null;\n    if (d.length === 10) return '+1' + d;\n    if (d.length === 11 && d[0] === '1') return '+' + d;\n    return null;\n  }\n  function clean(v, max, required) {\n    if (v === undefined || v === null) v = '';\n    if (typeof v !== 'string') throw new Err(400, 'Text fields must be strings.');\n    const t = v.replace(/[\\u0000-\\u001f\\u007f]/g, ' ').trim();\n    if ((required && !t) || t.length > max) throw new Err(400, 'Missing or too long text field (max ' + max + ' characters).');\n    return t;\n  }\n  class Err extends Error {\n    constructor(status, message, code) { super(message); this.status = status; this.code = code || 'invalid'; }\n  }\n  function fail(status, message, code) { throw new Err(status, message, code); }\n  function validId(v) {\n    return typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v) && !['__proto__', 'constructor', 'prototype'].includes(v);\n  }\n  function items(v) {\n    if (!Array.isArray(v) || v.length < 1 || v.length > 20) fail(400, 'items must contain 1 to 20 services.');\n    return v.map(i => {\n      if (!isObj(i) || !validId(i.service)) fail(400, 'Each item needs a service key.');\n      const quantity = i.quantity === undefined ? 1 : i.quantity;\n      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) fail(400, 'quantity must be a whole number from 1 to 100.');\n      return { service: i.service, quantity };\n    });\n  }\n  function price(list, custom, c) {\n    if (!Number.isInteger(c.tax_basis_points) || c.tax_basis_points < 0 || c.tax_basis_points > 10000)\n      fail(500, 'tax_basis_points setting is invalid.', 'bad_settings');\n    const missing = [];\n    const lines = list.map(i => {\n      const p = own(c.price_book, i.service) ? c.price_book[i.service] : null;\n      if (!p) { missing.push(i.service); return { service: i.service, label: i.service, quantity: i.quantity, unit_cents: null, line_cents: null }; }\n      if (!Number.isInteger(p.cents) || p.cents < 0 || p.cents > 10000000) fail(500, 'Price book has an invalid price for ' + i.service + '.', 'bad_settings');\n      return { service: i.service, label: String(p.label || i.service), quantity: i.quantity, unit_cents: p.cents, line_cents: p.cents * i.quantity };\n    });\n    if (custom !== null && custom !== undefined) {\n      if (!Number.isInteger(custom) || custom < 1 || custom > 100000000) fail(400, 'custom_total_cents must be a positive whole number of cents.');\n      return { lines, missing: [], custom: true, subtotal_cents: custom, tax_cents: 0, total_cents: custom };\n    }\n    if (missing.length) return { lines, missing, custom: false, subtotal_cents: null, tax_cents: null, total_cents: null };\n    const subtotal = lines.reduce((a, l) => a + l.line_cents, 0);\n    const tax = Math.round(subtotal * c.tax_basis_points / 10000);\n    return { lines, missing, custom: false, subtotal_cents: subtotal, tax_cents: tax, total_cents: subtotal + tax };\n  }\n  function message(q, c) {\n    const first = q.customer_name.split(' ')[0];\n    const desc = q.price.lines.map(l => l.label + (l.quantity > 1 ? ' x' + l.quantity : '')).join(', ');\n    let m = 'Hi ' + first + ', this is ' + c.business_name + '. Quote ' + q.id + ' (revision ' + q.revision + '): ' + desc + '. Total ' + money(q.price.total_cents);\n    m += q.price.custom ? ' (final price).' : ', including ' + money(q.price.tax_cents) + ' tax.';\n    if (q.customer_note) m += ' ' + q.customer_note;\n    m += ' Reply to this text if you have questions. Reply STOP to opt out.';\n    return m;\n  }\n  function localTime(ms, c) {\n    return new Intl.DateTimeFormat('en-US', { timeZone: c.timezone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short' }).format(new Date(ms));\n  }\n  function canSendNow(now, c) {\n    if (c.demo_mode && !c.demo_quiet_hours) return true;\n    const h = Number(new Intl.DateTimeFormat('en-US', { timeZone: c.timezone, hourCycle: 'h23', hour: '2-digit' }).format(new Date(now))) % 24;\n    return h >= c.send_start_hour && h < c.send_end_hour;\n  }\n  function log(q, now, event, by, detail) {\n    q.updated_at = iso(now);\n    q.history.push({ at: iso(now), event, revision: q.revision, by: by || 'system', detail: detail || '' });\n    if (q.history.length > 50) q.history.splice(0, q.history.length - 50);\n  }\n  function notice(st, q, event, text, now) {\n    st.notices.push({ id: q.id + ':' + q.revision + ':' + event + ':' + now, quote_id: q.id, revision: q.revision, event, text, attempts: 0, created_at: iso(now) });\n  }\n  function reviewText(q, c) {\n    if (q.status === 'needs_price') return 'Quote ' + q.id + ' revision ' + q.revision + ' for ' + q.customer_name + ' needs a price. Not in the price book: ' + q.price.missing.join(', ') + '. Nothing was sent to the customer.';\n    return 'Quote ' + q.id + ' revision ' + q.revision + ' is waiting for approval. To: ' + q.phone + '. Message: ' + q.message + ' Expires ' + localTime(Date.parse(q.expires_at), c) + '.';\n  }\n  function setDraft(q, now, c) {\n    q.price = price(q.items, q.custom_total_cents, c);\n    q.status = q.price.missing.length ? 'needs_price' : 'pending';\n    q.message = q.price.missing.length ? '' : message(q, c);\n    if (q.message.length > 1500) fail(400, 'The customer message is too long. Use fewer items or a shorter note.');\n    q.expires_at = iso(now + c.approval_hours * HOUR);\n    q.reminder_at = iso(now + c.reminder_hours * HOUR);\n    q.reminded = false;\n    q.approved_by = null;\n    q.approved_revision = null;\n  }\n  const OPEN = ['needs_price', 'pending'];\n  const FINAL = ['sent', 'rejected', 'cancelled', 'expired'];\n\n  function sweepState(st, now, c) {\n    for (const q of Object.values(st.quotes)) {\n      if (OPEN.includes(q.status) && now >= Date.parse(q.expires_at)) {\n        q.status = 'expired';\n        log(q, now, 'expired');\n        notice(st, q, 'expired', 'Quote ' + q.id + ' revision ' + q.revision + ' expired. Nothing was sent to the customer. Revise it to start a new approval.', now);\n      } else if (OPEN.includes(q.status) && !q.reminded && now >= Date.parse(q.reminder_at)) {\n        q.reminded = true;\n        log(q, now, 'reminded');\n        notice(st, q, 'reminder', 'Reminder: ' + reviewText(q, c), now);\n      }\n      if (q.status === 'sending' && now - Date.parse(q.sending_at) >= 10 * MIN) {\n        q.status = 'needs_review';\n        log(q, now, 'needs_review', 'system', 'No send result was recorded.');\n        notice(st, q, 'needs_review', 'Quote ' + q.id + ' has no recorded send result. Check Twilio before doing anything else.', now);\n      }\n    }\n  }\n  function prune(st, now, c) {\n    for (const [id, q] of Object.entries(st.quotes)) {\n      if (FINAL.includes(q.status) && now - Date.parse(q.updated_at) > c.retention_days * 24 * HOUR) delete st.quotes[id];\n    }\n  }\n  function ownerOutbound(st) {\n    if (!st.notices.length) return null;\n    const batch = st.notices.slice(0, 20);\n    const text = batch.map(n => n.text).join('\\n\\n');\n    return { kind: 'owner', notice_ids: batch.map(n => n.id), text,\n      payload: { text, content: text.length > 1900 ? text.slice(0, 1890) + '...' : text,\n        notices: batch.map(n => ({ quote_id: n.quote_id, revision: n.revision, event: n.event, text: n.text })) } };\n  }\n\n  function run(state, source, body, settings, now) {\n    const c = cfg(settings);\n    let st = state && isObj(state.quotes) ? clone(state) : empty();\n    if (!Array.isArray(st.notices)) st.notices = [];\n    // Time-based changes persist even when the requested action is refused.\n    sweepState(st, now, c);\n    const before = clone(st);\n    const done = (status, result, outbound) => ({ state: st, http_status: status, result, outbound: outbound || null });\n    try {\n      if (!(c.approval_hours > 0 && c.reminder_hours > 0 && c.reminder_hours < c.approval_hours))\n        fail(500, 'Settings need approval_hours greater than reminder_hours, and both above zero.', 'bad_settings');\n      if (source === 'sweep') {\n        prune(st, now, c);\n        return done(200, { ok: true, action: 'sweep', pending_notices: st.notices.length }, ownerOutbound(st));\n      }\n      if (!isObj(body)) fail(400, 'Send a JSON object.');\n      if (source === 'intake') {\n        if (body.action !== undefined && body.action !== 'submit') fail(403, 'The intake webhook only creates drafts.', 'forbidden_action');\n        if (!validId(body.quote_id)) fail(400, 'quote_id is required: 1 to 64 letters, numbers, _ or -.');\n        const p = phone(body.phone);\n        if (!p) fail(400, 'phone must be a US 10 digit number or an international number starting with +.');\n        if (body.sms_ok !== undefined && typeof body.sms_ok !== 'boolean') fail(400, 'sms_ok must be true or false.');\n        const input = {\n          customer_name: clean(body.customer_name, 80, true),\n          phone: p, sms_ok: body.sms_ok === true,\n          items: items(body.items),\n          customer_note: clean(body.customer_note, 300, false)\n        };\n        const fingerprint = JSON.stringify(input);\n        if (own(st.quotes, body.quote_id)) {\n          const old = st.quotes[body.quote_id];\n          if (old.fingerprint === fingerprint) return done(200, { ok: true, duplicate: true, quote: old });\n          fail(409, 'This quote_id already exists with different details. Use the owner webhook to revise it.', 'conflict');\n        }\n        prune(st, now, c);\n        if (Object.keys(st.quotes).length >= c.max_quotes) fail(507, 'Quote storage is full. Archive old quotes or move to a database.', 'storage_full');\n        const q = Object.assign({ id: body.quote_id, revision: 1, custom_total_cents: null, created_at: iso(now), fingerprint, history: [], provider_id: null }, input);\n        setDraft(q, now, c);\n        log(q, now, 'created', 'intake');\n        st.quotes[q.id] = q;\n        notice(st, q, 'review', reviewText(q, c), now);\n        return done(201, { ok: true, duplicate: false, quote: q }, ownerOutbound(st));\n      }\n      if (source !== 'owner') fail(403, 'Unknown entry point.', 'forbidden_action');\n      const action = body.action;\n      if (action === 'list') {\n        const list = Object.values(st.quotes).filter(q => !body.status || q.status === body.status);\n        return done(200, { ok: true, count: list.length, quotes: list });\n      }\n      if (action === 'reset') {\n        if (!c.demo_mode) fail(403, 'Reset only works in demo mode.', 'forbidden_action');\n        st = empty();\n        return done(200, { ok: true, reset: true });\n      }\n      if (!validId(body.quote_id)) fail(400, 'quote_id is required.');\n      if (!own(st.quotes, body.quote_id)) fail(404, 'Quote not found.', 'not_found');\n      const q = st.quotes[body.quote_id];\n      if (action === 'get') return done(200, { ok: true, quote: q });\n      if (!['approve', 'reject', 'revise', 'cancel', 'resolve'].includes(action)) fail(400, 'Unknown action.');\n      if (typeof body.approver !== 'string' || !c.approvers.includes(body.approver)) fail(403, 'approver is not on the allowed list.', 'forbidden_approver');\n      if (!Number.isInteger(body.revision)) fail(400, 'revision is required as a whole number.');\n      if (body.revision !== q.revision) fail(409, 'This approval or change is for revision ' + body.revision + '. The current revision is ' + q.revision + '. Review the current quote.', 'stale_revision');\n      const by = body.approver;\n\n      if (action === 'approve') {\n        if (q.status !== 'pending') fail(409, 'Quote is ' + q.status + '. Only a pending quote can be approved.', 'wrong_status');\n        if (!q.price.custom) {\n          const current = price(q.items, null, c);\n          if (JSON.stringify(current) !== JSON.stringify(q.price)) fail(409, 'The price book changed after this draft. Revise the quote and review the new price.', 'price_changed');\n        }\n        if (message(q, c) !== q.message) fail(409, 'The message settings changed after this draft. Revise the quote and review it again.', 'message_changed');\n        if (!q.sms_ok) fail(409, 'The customer has not agreed to text messages. Nothing was sent.', 'no_consent');\n        if ((c.opted_out || []).map(phone).includes(q.phone)) fail(409, 'The customer opted out. Nothing was sent.', 'opted_out');\n        if (!canSendNow(now, c)) fail(409, 'It is outside sending hours in ' + c.timezone + '. Approve again during sending hours.', 'quiet_hours');\n        q.status = 'sending';\n        q.sending_at = iso(now);\n        q.approved_by = by;\n        q.approved_revision = q.revision;\n        log(q, now, 'approved', by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q }, {\n          kind: 'customer', quote_id: q.id, revision: q.revision,\n          To: q.phone, From: c.from_number || '', Body: q.message,\n          demo_outcome: c.demo_mode && typeof body.demo_outcome === 'string' ? body.demo_outcome : 'sent'\n        });\n      }\n      if (action === 'revise') {\n        if (!['needs_price', 'pending', 'expired', 'send_failed', 'rejected'].includes(q.status))\n          fail(409, 'Quote is ' + q.status + ' and cannot be revised.', 'wrong_status');\n        if (body.items !== undefined) q.items = items(body.items);\n        if (body.customer_name !== undefined) q.customer_name = clean(body.customer_name, 80, true);\n        if (body.phone !== undefined) {\n          const p = phone(body.phone);\n          if (!p) fail(400, 'phone is invalid.');\n          q.phone = p;\n        }\n        if (body.sms_ok !== undefined) {\n          if (typeof body.sms_ok !== 'boolean') fail(400, 'sms_ok must be true or false.');\n          q.sms_ok = body.sms_ok;\n        }\n        if (body.customer_note !== undefined) q.customer_note = clean(body.customer_note, 300, false);\n        q.custom_total_cents = body.custom_total_cents === undefined ? null : body.custom_total_cents;\n        q.revision += 1;\n        setDraft(q, now, c);\n        log(q, now, 'revised', by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        notice(st, q, 'review', reviewText(q, c), now);\n        return done(200, { ok: true, quote: q }, ownerOutbound(st));\n      }\n      if (action === 'reject' || action === 'cancel') {\n        if (!['needs_price', 'pending', 'expired', 'send_failed'].includes(q.status))\n          fail(409, 'Quote is ' + q.status + ' and cannot be ' + (action === 'reject' ? 'rejected' : 'cancelled') + '.', 'wrong_status');\n        q.status = action === 'reject' ? 'rejected' : 'cancelled';\n        log(q, now, q.status, by, clean(body.reason, 300, false));\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q });\n      }\n      if (action === 'resolve') {\n        if (q.status !== 'needs_review') fail(409, 'Only a quote that needs review can be resolved.', 'wrong_status');\n        if (body.outcome === 'sent') {\n          q.status = 'sent';\n          q.provider_id = clean(body.provider_id, 100, false) || null;\n        } else if (body.outcome === 'not_sent') {\n          q.status = 'send_failed';\n        } else fail(400, 'outcome must be sent or not_sent.');\n        log(q, now, 'resolved_' + body.outcome, by);\n        st.notices = st.notices.filter(n => n.quote_id !== q.id);\n        return done(200, { ok: true, quote: q });\n      }\n    } catch (e) {\n      if (!(e instanceof Err)) throw e;\n      st = before;\n      return done(e.status, { ok: false, error: e.code, message: e.message });\n    }\n  }\n\n  function statusOf(r) {\n    if (!r) return 0;\n    const n = Number(r.statusCode !== undefined ? r.statusCode : r.status);\n    return Number.isFinite(n) ? n : 0;\n  }\n  function record(state, plan, response, settings, now) {\n    const c = cfg(settings);\n    const st = clone(state);\n    const out = plan.outbound;\n    let result = clone(plan.result);\n    let http_status = plan.http_status;\n    if (!out) return { state: st, http_status, result };\n    const code = statusOf(response);\n    let body = response && response.body !== undefined ? response.body : {};\n    if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }\n    if (!isObj(body)) body = {};\n    const ok = code >= 200 && code < 300;\n\n    if (out.kind === 'owner') {\n      if (ok) {\n        st.notices = st.notices.filter(n => !out.notice_ids.includes(n.id));\n      } else {\n        for (const n of st.notices) if (out.notice_ids.includes(n.id)) n.attempts += 1;\n        const dropped = st.notices.filter(n => n.attempts >= 3);\n        for (const n of dropped) {\n          if (own(st.quotes, n.quote_id)) log(st.quotes[n.quote_id], now, 'owner_notice_failed', 'system', n.event);\n        }\n        st.notices = st.notices.filter(n => n.attempts < 3);\n        // Move failed notices behind newer ones so later notices are not blocked.\n        const failed = st.notices.filter(n => out.notice_ids.includes(n.id));\n        st.notices = st.notices.filter(n => !out.notice_ids.includes(n.id)).concat(failed);\n      }\n      result.owner_notified = ok;\n      if (result.quote && own(st.quotes, result.quote.id)) result.quote = st.quotes[result.quote.id];\n      return { state: st, http_status, result };\n    }\n\n    const q = st.quotes[out.quote_id];\n    if (!q || q.status !== 'sending' || q.revision !== out.revision) {\n      return { state: st, http_status: 409, result: { ok: false, error: 'wrong_status', message: 'No matching send was in progress.' } };\n    }\n    if (ok && typeof body.sid === 'string' && body.sid) {\n      q.status = 'sent';\n      q.provider_id = body.sid;\n      q.sent_at = iso(now);\n      log(q, now, 'sent', 'system', body.sid);\n    } else if (code >= 400 && code < 500 && code !== 408) {\n      q.status = 'send_failed';\n      log(q, now, 'send_failed', 'system', 'HTTP ' + code + (body.code ? ', provider code ' + body.code : ''));\n      notice(st, q, 'send_failed', 'Quote ' + q.id + ' was rejected by the text provider (HTTP ' + code + '). Nothing was sent. Fix the problem, revise the quote, and approve it again.', now);\n      http_status = 502;\n    } else {\n      q.status = 'needs_review';\n      log(q, now, 'needs_review', 'system', code ? 'HTTP ' + code : 'No response');\n      notice(st, q, 'needs_review', 'Quote ' + q.id + ': unknown send result. Check Twilio, then resolve it as sent or not_sent. It will not be sent again automatically.', now);\n      http_status = 502;\n    }\n    result = { ok: q.status === 'sent', quote: q };\n    return { state: st, http_status, result };\n  }\n\n  function demoResponse(out) {\n    if (!out) return {};\n    if (out.kind === 'owner') return { statusCode: 200, body: { ok: true } };\n    if (out.demo_outcome === 'rejected') return { statusCode: 400, body: { code: 21211, message: 'Demo: invalid number' } };\n    if (out.demo_outcome === 'timeout') return { statusCode: 0, body: {} };\n    return { statusCode: 201, body: { sid: 'SM_demo_' + out.quote_id + '_' + out.revision } };\n  }\n\n  return { DEFAULTS, empty, run, record, demoResponse, phone, price, cfg, MIN, HOUR };\n})();\n\n\nconst s = $('Settings').first().json;\nconst p = $('Plan').first().json;\nconst root = $getWorkflowStaticData('global');\nconst key = s.settings.demo_mode ? 'quoteApprovalDemo' : 'quoteApprovalLive';\nconst r = QA.record(root[key], p, $input.first().json, s.settings, s.now);\nroot[key] = r.state;\nreturn [{ json: { http_status: r.http_status, result: r.result } }];\n"
+      }
+    },
+    {
+      "id": "23d40406-2126-455a-ac26-4e1eb9921555",
+      "name": "Webhook Request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "5d91ca2a-8d97-435b-b0f5-983f79570384",
+              "leftValue": "={{ $('Settings').first().json.source !== 'sweep' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "22be94d7-7428-491a-807d-800c4e581169",
+      "name": "Reply",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2160,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.result) }}",
+        "options": {
+          "responseCode": "={{ $json.http_status }}"
+        }
+      }
+    },
+    {
+      "id": "6ae9df10-3d34-4d87-a7ad-66545266b766",
+      "name": "Read Me",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -480
+      ],
+      "parameters": {
+        "height": 340,
+        "width": 800,
+        "content": "## Quote approval gate (No BS AI)\nPOST /webhook/quote-intake creates a draft. Nothing goes to the customer yet.\nPOST /webhook/quote-owner approves, revises, rejects, cancels, or lists quotes.\nApproval must name the exact revision. Silence expires the quote. No Wait nodes.\n\nLive setup: 1) Edit Settings. 2) Add different Header Auth credentials to both webhooks. 3) Add a Twilio credential. 4) Set webhooks_protected true and demo_mode false. 5) Publish.\n\nWant it set up on your number? DM SETUP to @nobsaiHQ on X"
+      }
+    }
+  ],
+  "connections": {
+    "Quote Intake": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Owner Actions": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Plan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan": {
+      "main": [
+        [
+          {
+            "node": "Needs a Message?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs a Message?": {
+      "main": [
+        [
+          {
+            "node": "Demo Mode?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Webhook Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo Mode?": {
+      "main": [
+        [
+          {
+            "node": "Demo Delivery",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Customer Message?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Customer Message?": {
+      "main": [
+        [
+          {
+            "node": "Twilio: Send Approved Quote",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Demo Delivery": {
+      "main": [
+        [
+          {
+            "node": "Record Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Twilio: Send Approved Quote": {
+      "main": [
+        [
+          {
+            "node": "Record Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Owner": {
+      "main": [
+        [
+          {
+            "node": "Record Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Result": {
+      "main": [
+        [
+          {
+            "node": "Webhook Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Request?": {
+      "main": [
+        [
+          {
+            "node": "Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/New_York"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "builtBy": "No BS AI"
+  },
+  "tags": []
+}
